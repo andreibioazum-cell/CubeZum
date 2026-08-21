@@ -1,13 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#0b0620">
 <title>CubeZum</title>
 <link rel="icon" href="res/drawable/icon.png">
+<link rel="manifest" href="manifest.webmanifest">
 <style>
   html, body {
     margin: 0; padding: 0; height: 100%; width: 100%;
@@ -25,27 +27,32 @@
   const canvas = document.getElementById("c");
   const ctx = canvas.getContext("2d");
 
-  const SPEED = 10.4, GRAV = 78, JUMP = 17.6, SHIPG = 26, SHIPT = 52;
-  const ST = { MENU: 0, SELECT: 1, PLAY: 2, DEAD: 3, WIN: 4 };
-  const O = { SPIKE: 1, BLOCK: 2, PAD: 3, ORB: 4, SHIP: 5, CUBE: 6, END: 7, SAW: 8, SPIKE_U: 9 };
+  const GRAV = 78, JUMP = 17.6, SHIPG = 26, SHIPT = 52;
+  const ST = { MENU: 0, SELECT: 1, PLAY: 2, DEAD: 3, WIN: 4, PAUSE: 5 };
+  const O = { SPIKE: 1, BLOCK: 2, PAD: 3, ORB: 4, SHIP: 5, CUBE: 6, END: 7, SAW: 8, SPIKE_U: 9, COIN: 10, FAST: 11 };
+
+  const NAMES = ["PULSE", "SAWS", "SHIP", "VAULT", "RUSH"];
+  const DIFF  = ["EASY", "NORMAL", "HARD", "HARD", "INSANE"];
 
   let W = 1600, H = 900, dpr = 1;
   let state = ST.MENU, level = 0, attempts = 1;
-  let bestp = [0, 0, 0];
+  let bestp = [0, 0, 0, 0, 0];
+  let coinsBest = [0, 0, 0, 0, 0];
   try {
-    const s = JSON.parse(localStorage.getItem("cubezum_best") || "[0,0,0]");
-    if (Array.isArray(s)) bestp = s;
+    const s = JSON.parse(localStorage.getItem("cubezum_save") || "null");
+    if (s && s.bestp) { bestp = s.bestp; coinsBest = s.coinsBest || coinsBest; }
   } catch (e) {}
 
   let px, py, pvy, prot, grounded, ship, dead, won, hold, tap;
-  let ttime = 0, shake = 0, flash = 0, progress = 0, endx = 90, camx = 0, camy = 3.6, wait_t = 0;
+  let ttime = 0, shake = 0, flash = 0, progress = 0, endx = 90;
+  let camx = 0, camy = 3.6, wait_t = 0, jumpBuf = 0, coyote = 0;
+  let spd = 10.4, coins = 0, coinTotal = 0, splash = 0;
   let objs = [], pts = [], trail = [];
-  let menuRot = 0;
-  let last = performance.now();
-  let acc = 0;
+  let menuRot = 0, last = performance.now(), acc = 0;
+  let actx = null;
 
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     W = canvas.width = Math.floor(innerWidth * dpr);
     H = canvas.height = Math.floor(innerHeight * dpr);
   }
@@ -56,47 +63,83 @@
   function aabb(ax, ay, aw, ah, bx, by, bw, bh) {
     return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
   }
+  function save() {
+    try { localStorage.setItem("cubezum_save", JSON.stringify({ bestp, coinsBest })); } catch (e) {}
+  }
 
-  function add(type, x, y, w, h) { objs.push({ type, x, y, w, h }); }
+  function audio() {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === "suspended") actx.resume();
+    return actx;
+  }
+  function beep(freq, dur, type, vol) {
+    try {
+      const a = audio();
+      const o = a.createOscillator();
+      const g = a.createGain();
+      o.type = type || "square";
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(vol || 0.07, a.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + dur);
+      o.connect(g); g.connect(a.destination);
+      o.start(); o.stop(a.currentTime + dur);
+    } catch (e) {}
+  }
+  function sfxJump() { beep(560, 0.09, "square", 0.06); }
+  function sfxPad()  { beep(720, 0.12, "square", 0.07); }
+  function sfxCoin() { beep(1180, 0.1, "triangle", 0.08); beep(1560, 0.14, "triangle", 0.05); }
+  function sfxDie()  { beep(90, 0.28, "sawtooth", 0.1); beep(50, 0.35, "square", 0.06); }
+  function sfxWin()  { beep(523, 0.12); setTimeout(() => beep(659, 0.12), 90); setTimeout(() => beep(784, 0.22), 180); }
+
+  function add(type, x, y, w, h) { objs.push({ type, x, y, w, h, used: 0 }); }
   function spikes(x, n) { for (let i = 0; i < n; i++) add(O.SPIKE, x + i, 0, 1, 1); }
+  function blocks(x, y, n, h) { for (let i = 0; i < n; i++) add(O.BLOCK, x + i, y, 1, h || 1); }
 
   function build(id) {
-    objs = [];
+    objs = []; coins = 0; coinTotal = 0; spd = 10.4;
     if (id === 0) {
       spikes(12, 1); spikes(16, 2);
+      add(O.COIN, 18.2, 2.2, 0.45, 0.45);
       add(O.BLOCK, 21, 0, 1, 1); spikes(24, 1);
-      add(O.BLOCK, 28, 0, 1, 1); add(O.BLOCK, 29, 0, 1, 1); add(O.BLOCK, 29, 1, 1, 1);
-      add(O.BLOCK, 30, 0, 1, 1); add(O.BLOCK, 30, 1, 1, 1); add(O.BLOCK, 30, 2, 1, 1);
+      blocks(28, 0, 1, 1); blocks(29, 0, 1, 2); blocks(30, 0, 1, 3);
       spikes(33, 1);
       add(O.PAD, 37.2, 0, 1, 0.35); spikes(40, 2);
+      add(O.COIN, 41.5, 3.4, 0.45, 0.45);
       add(O.BLOCK, 45, 0, 2, 1); spikes(48, 1);
       add(O.ORB, 52.2, 2.15, 0.7, 0.7); spikes(51, 3);
-      add(O.BLOCK, 57, 0, 3, 1); spikes(61, 2);
+      blocks(57, 0, 3, 1); spikes(61, 2);
       add(O.SAW, 66.5, 1.35, 1.1, 1.1); spikes(70, 1);
       add(O.BLOCK, 74, 0, 1, 1); add(O.SPIKE, 74, 1, 1, 1); spikes(78, 2);
       add(O.PAD, 82, 0, 1, 0.35); spikes(85, 3);
-      add(O.END, 92, 0, 1.2, 4); endx = 92;
+      add(O.COIN, 86.4, 3.6, 0.45, 0.45);
+      add(O.END, 94, 0, 1.2, 4); endx = 94;
     } else if (id === 1) {
       spikes(10, 2); add(O.SAW, 15, 1.2, 1.15, 1.15); spikes(18, 1);
       add(O.BLOCK, 22, 0, 1, 1); add(O.BLOCK, 23, 0, 1, 2); spikes(26, 2);
       add(O.PAD, 30, 0, 1, 0.35); add(O.BLOCK, 33, 2, 2, 1); spikes(33, 2);
+      add(O.COIN, 33.6, 3.4, 0.45, 0.45);
       add(O.ORB, 38.4, 2.4, 0.7, 0.7); spikes(37, 3);
       add(O.SAW, 43, 2.6, 1, 1); add(O.BLOCK, 47, 0, 1, 1); add(O.SPIKE, 47, 1, 1, 1);
       spikes(50, 1); add(O.BLOCK, 54, 0, 3, 1); add(O.SPIKE, 55, 1, 1, 1);
       add(O.PAD, 59.5, 0, 1, 0.35); spikes(62, 3);
       add(O.ORB, 67, 2.3, 0.7, 0.7); spikes(66, 2);
       add(O.SAW, 72, 1.3, 1.2, 1.2); add(O.SAW, 75.5, 2.8, 0.95, 0.95); spikes(79, 2);
+      add(O.COIN, 75.5, 4.4, 0.45, 0.45);
       add(O.BLOCK, 83, 0, 1, 1); add(O.BLOCK, 84, 0, 1, 2); add(O.BLOCK, 85, 0, 1, 3); spikes(88, 1);
       add(O.PAD, 92, 0, 1, 0.35); add(O.ORB, 96, 3.1, 0.7, 0.7); spikes(95, 3);
-      add(O.END, 104, 0, 1.2, 4); endx = 104;
-    } else {
+      add(O.COIN, 100, 2.1, 0.45, 0.45);
+      add(O.SAW, 103, 1.25, 1.1, 1.1); spikes(107, 2);
+      add(O.END, 114, 0, 1.2, 4); endx = 114;
+    } else if (id === 2) {
       spikes(11, 1); spikes(14, 2);
       add(O.SHIP, 20, 0, 1.1, 3.5);
       add(O.BLOCK, 26, 0, 1.4, 1.6);
       add(O.SPIKE_U, 30, 6.2, 1, 1); add(O.SPIKE_U, 31, 6.2, 1, 1);
+      add(O.COIN, 32.5, 3.4, 0.45, 0.45);
       add(O.BLOCK, 35, 0, 2.2, 2.1); add(O.SPIKE_U, 40, 6.2, 1, 1);
       add(O.SAW, 44, 3.4, 1.05, 1.05); add(O.BLOCK, 48, 5.2, 2.0, 1.6);
       add(O.SPIKE, 52, 0, 1, 1); add(O.SPIKE, 53, 0, 1, 1);
+      add(O.COIN, 54.6, 4.2, 0.45, 0.45);
       add(O.BLOCK, 57, 0, 1.5, 1.4);
       add(O.SPIKE_U, 62, 6.2, 1, 1); add(O.SPIKE_U, 66, 6.2, 1, 1);
       add(O.SAW, 70, 2.2, 1.1, 1.1); add(O.BLOCK, 74, 0, 2.4, 2.4);
@@ -105,18 +148,56 @@
       add(O.ORB, 92.3, 2.5, 0.7, 0.7); spikes(91, 3);
       add(O.SAW, 97, 1.25, 1.15, 1.15);
       add(O.BLOCK, 101, 0, 1, 1); add(O.SPIKE, 101, 1, 1, 1); spikes(104, 2);
-      add(O.END, 112, 0, 1.2, 4); endx = 112;
+      add(O.COIN, 108, 2.3, 0.45, 0.45);
+      add(O.END, 116, 0, 1.2, 4); endx = 116;
+    } else if (id === 3) {
+      spikes(11, 2);
+      add(O.PAD, 15.5, 0, 1, 0.35);
+      add(O.ORB, 19.8, 3.0, 0.7, 0.7);
+      add(O.COIN, 20.0, 4.3, 0.45, 0.45);
+      spikes(19, 2);
+      blocks(24, 0, 1, 1); blocks(25, 0, 1, 2); spikes(28, 1);
+      add(O.ORB, 32.2, 2.2, 0.7, 0.7); spikes(31, 3);
+      add(O.SAW, 37, 1.3, 1.15, 1.15);
+      add(O.PAD, 41, 0, 1, 0.35); add(O.BLOCK, 44, 2.4, 3, 1); spikes(44, 3);
+      add(O.COIN, 45.2, 3.8, 0.45, 0.45);
+      add(O.ORB, 50.5, 2.5, 0.7, 0.7); spikes(49, 3);
+      blocks(55, 0, 2, 1); add(O.SPIKE, 56, 1, 1, 1);
+      add(O.SAW, 61, 2.5, 1.05, 1.05); spikes(65, 2);
+      add(O.PAD, 69, 0, 1, 0.35); add(O.ORB, 73.4, 3.2, 0.7, 0.7); spikes(72, 3);
+      add(O.COIN, 77, 2.2, 0.45, 0.45);
+      add(O.BLOCK, 81, 0, 1, 1); add(O.BLOCK, 82, 0, 1, 2); add(O.BLOCK, 83, 0, 1, 1);
+      spikes(86, 2); add(O.SAW, 90.5, 1.35, 1.2, 1.2);
+      add(O.PAD, 95, 0, 1, 0.35); spikes(98, 3);
+      add(O.END, 106, 0, 1.2, 4); endx = 106;
+    } else {
+      add(O.FAST, 8, 0, 1.1, 3.2);
+      spikes(12, 1); spikes(16, 2);
+      add(O.SAW, 20, 1.25, 1.1, 1.1);
+      add(O.PAD, 24, 0, 1, 0.35); spikes(27, 3);
+      add(O.COIN, 28.2, 3.7, 0.45, 0.45);
+      add(O.ORB, 32.5, 2.3, 0.7, 0.7); spikes(31, 3);
+      add(O.BLOCK, 37, 0, 1, 1); add(O.SPIKE, 37, 1, 1, 1); spikes(40, 2);
+      add(O.SAW, 45, 2.7, 1, 1); add(O.SAW, 48.5, 1.3, 1.1, 1.1);
+      add(O.SHIP, 53, 0, 1.1, 3.5);
+      add(O.BLOCK, 58, 0, 1.6, 1.7); add(O.SPIKE_U, 62, 6.2, 1, 1);
+      add(O.COIN, 64, 3.5, 0.45, 0.45);
+      add(O.BLOCK, 67, 5.0, 2.2, 1.8); add(O.SAW, 72, 2.4, 1.05, 1.05);
+      add(O.CUBE, 77, 0, 1.1, 3.5);
+      spikes(81, 2); add(O.PAD, 85, 0, 1, 0.35);
+      add(O.ORB, 89.4, 2.6, 0.7, 0.7); spikes(88, 3);
+      add(O.COIN, 94, 2.2, 0.45, 0.45);
+      add(O.SAW, 97, 1.3, 1.2, 1.2); spikes(101, 2);
+      add(O.END, 110, 0, 1.2, 4); endx = 110;
     }
+    coinTotal = objs.filter(o => o.type === O.COIN).length;
   }
 
   function burst(x, y, col, n) {
     for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = 4 + Math.random() * 10;
-      pts.push({
-        x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp + 3,
-        life: 0.45 + Math.random() * 0.5, size: 0.12 + Math.random() * 0.22, col
-      });
+      const a = Math.random() * Math.PI * 2, sp = 4 + Math.random() * 10;
+      pts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp + 3,
+        life: 0.45 + Math.random() * 0.5, size: 0.12 + Math.random() * 0.22, col });
     }
   }
 
@@ -124,6 +205,7 @@
     px = 0; py = 0; pvy = 0; prot = 0;
     grounded = 1; ship = 0; dead = 0; won = 0; hold = 0; tap = 0;
     ttime = 0; shake = 0; flash = 0; progress = 0;
+    jumpBuf = 0; coyote = 0; splash = 0.9;
     pts = []; trail = []; camx = 4; camy = 3.6;
     build(level);
   }
@@ -133,32 +215,43 @@
     dead = 1; state = ST.DEAD; wait_t = 0; shake = 0.55; flash = 0.35;
     burst(px + 0.5, py + 0.5, "#3ef6ff", 28);
     burst(px + 0.5, py + 0.5, "#ff38d0", 14);
-    try { navigator.vibrate && navigator.vibrate(80); } catch (e) {}
+    sfxDie();
+    try { navigator.vibrate && navigator.vibrate(70); } catch (e) {}
   }
   function win() {
     if (won || dead) return;
-    won = 1; state = ST.WIN;
+    won = 1; state = ST.WIN; wait_t = 0;
     burst(px + 0.5, py + 1.2, "#ffd93a", 24);
     burst(px + 0.5, py + 1.2, "#5dffb0", 18);
     bestp[level] = 100;
-    try { localStorage.setItem("cubezum_best", JSON.stringify(bestp)); } catch (e) {}
+    coinsBest[level] = Math.max(coinsBest[level] || 0, coins);
+    save();
+    sfxWin();
   }
-  function jumpNow(pwr) { pvy = pwr; grounded = 0; }
+  function jumpNow(pwr) { pvy = pwr; grounded = 0; coyote = 0; jumpBuf = 0; sfxJump(); }
 
   let tracc = 0;
   function update(dt) {
     ttime += dt;
     if (shake > 0) shake -= dt;
     if (flash > 0) flash -= dt;
+    if (splash > 0) splash -= dt;
     menuRot += dt * 55;
-
-    if (state === ST.MENU || state === ST.SELECT) return;
+    if (state === ST.MENU || state === ST.SELECT || state === ST.PAUSE) return;
 
     if (dead || won) {
       wait_t += dt;
-      if (dead && tap && wait_t > 0.35) { attempts++; state = ST.PLAY; reset(); tap = 0; }
-      if (won && tap && wait_t > 0.4) { state = ST.SELECT; tap = 0; }
+      if (dead && tap && wait_t > 0.32) { attempts++; state = ST.PLAY; reset(); tap = 0; }
+      if (won && tap && wait_t > 0.45) {
+        if (level < 4) { level++; attempts = 1; state = ST.PLAY; reset(); }
+        else state = ST.SELECT;
+        tap = 0;
+      }
     } else {
+      jumpBuf = Math.max(0, jumpBuf - dt);
+      coyote = Math.max(0, coyote - dt);
+      if (tap) jumpBuf = 0.12;
+
       if (ship) {
         if (hold) pvy += SHIPT * dt;
         pvy -= SHIPG * dt;
@@ -173,7 +266,6 @@
         grounded = 0;
         if (py <= 0) { py = 0; pvy = 0; grounded = 1; prot = Math.round(prot / 90) * 90; }
         else prot += 400 * dt;
-        if (grounded && tap) jumpNow(JUMP);
         for (const o of objs) {
           if (o.type !== O.BLOCK) continue;
           const top = o.y + o.h;
@@ -181,30 +273,35 @@
             py = top; pvy = 0; grounded = 1; prot = Math.round(prot / 90) * 90;
           }
         }
+        if (grounded) coyote = 0.08;
+        if (jumpBuf > 0 && coyote > 0) jumpNow(JUMP);
       }
-      px += SPEED * dt;
+
+      px += spd * dt;
       progress = clamp(px / endx, 0, 1);
       const bp = Math.floor(progress * 100);
-      if (bp > bestp[level]) {
-        bestp[level] = bp;
-        try { localStorage.setItem("cubezum_best", JSON.stringify(bestp)); } catch (e) {}
-      }
+      if (bp > bestp[level]) { bestp[level] = bp; save(); }
+
       tracc += dt;
-      if (tracc > 0.018) {
+      if (tracc > 0.016) {
         tracc = 0;
         trail.push({ x: px + 0.5, y: py + 0.5 });
-        if (trail.length > 48) trail.shift();
+        if (trail.length > 56) trail.shift();
       }
-      if (tap && !ship) {
+
+      if (jumpBuf > 0 && !ship) {
         for (const o of objs) {
-          if (o.type === O.ORB && aabb(px, py, 1, 1, o.x - 0.15, o.y - 0.15, o.w + 0.3, o.h + 0.3)) {
-            jumpNow(JUMP);
+          if (o.type === O.ORB && !o.used &&
+              aabb(px, py, 1, 1, o.x - 0.2, o.y - 0.2, o.w + 0.4, o.h + 0.4)) {
+            jumpNow(JUMP); o.used = 1;
             burst(o.x + 0.35, o.y + 0.35, "#ffd93a", 10);
+            sfxPad();
             break;
           }
         }
       }
       tap = 0;
+
       for (const o of objs) {
         if (o.type === O.SPIKE || o.type === O.SPIKE_U) {
           if (aabb(px + 0.14, py + 0.12, 0.72, 0.76, o.x + 0.18, o.y + 0.1, o.w - 0.36, o.h - 0.18)) die();
@@ -218,14 +315,19 @@
           } else if (!grounded || py + 0.05 < o.y + o.h) {
             if (aabb(px + 0.16, py + 0.08, 0.68, 0.72, o.x, o.y, o.w, o.h) && py + 0.2 < o.y + o.h) die();
           }
-        } else if (o.type === O.PAD) {
-          if (aabb(px, py, 1, 1, o.x, o.y, o.w, o.h + 0.2)) {
-            jumpNow(JUMP * 1.38);
-            burst(o.x + 0.5, o.y + 0.4, "#ffd93a", 6);
+        } else if (o.type === O.PAD && !o.used) {
+          if (aabb(px, py, 1, 1, o.x, o.y, o.w, o.h + 0.25)) {
+            jumpNow(JUMP * 1.38); o.used = 1;
+            burst(o.x + 0.5, o.y + 0.4, "#ffd93a", 8);
+            sfxPad();
           }
         } else if (o.type === O.SHIP && aabb(px, py, 1, 1, o.x, o.y, o.w, o.h)) ship = 1;
         else if (o.type === O.CUBE && aabb(px, py, 1, 1, o.x, o.y, o.w, o.h)) { ship = 0; if (py < 0) py = 0; }
-        else if (o.type === O.END && px + 0.5 >= o.x) win();
+        else if (o.type === O.FAST && aabb(px, py, 1, 1, o.x, o.y, o.w, o.h)) spd = 13.4;
+        else if (o.type === O.COIN && !o.used && aabb(px, py, 1, 1, o.x, o.y, o.w, o.h)) {
+          o.used = 1; coins++; sfxCoin();
+          burst(o.x, o.y, "#ffe14a", 12);
+        } else if (o.type === O.END && px + 0.5 >= o.x) win();
       }
     }
 
@@ -234,21 +336,22 @@
       p.life -= dt; p.vy -= 18 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
       if (p.life <= 0) pts.splice(i, 1);
     }
-    camx += (px + 5.2 - camx) * clamp(dt * 8, 0, 1);
+    if (!dead) camx += (px + 5.2 - camx) * clamp(dt * 8, 0, 1);
     camy = 3.55;
-    if (shake > 0) { camx += (Math.random() - 0.5) * shake * 0.6; camy += (Math.random() - 0.5) * shake * 0.6; }
+    if (shake > 0) { camx += (Math.random() - 0.5) * shake * 0.55; camy += (Math.random() - 0.5) * shake * 0.55; }
   }
 
   function palette() {
     const u = 0.5 + 0.5 * Math.sin(ttime * 0.7 + progress * 6);
-    let r1 = 26, g1 = 10, b1 = 56, r2 = 10, g2 = 26, b2 = 62;
-    if (level === 1) { r1 = 46; g1 = 8; b1 = 30; r2 = 20; g2 = 6; b2 = 46; }
-    if (level === 2) { r1 = 8; g1 = 30; b1 = 46; r2 = 20; g2 = 10; b2 = 52; }
-    return [
-      (r1 + (r2 - r1) * u) | 0,
-      (g1 + (g2 - g1) * u) | 0,
-      (b1 + (b2 - b1) * u) | 0
+    const sets = [
+      [[26, 10, 56], [10, 26, 62]],
+      [[46, 8, 30], [20, 6, 46]],
+      [[8, 30, 46], [20, 10, 52]],
+      [[36, 14, 8], [18, 8, 40]],
+      [[8, 8, 40], [40, 8, 28]]
     ];
+    const [a, b] = sets[level] || sets[0];
+    return [(a[0] + (b[0] - a[0]) * u) | 0, (a[1] + (b[1] - a[1]) * u) | 0, (a[2] + (b[2] - a[2]) * u) | 0];
   }
 
   function world() {
@@ -256,13 +359,14 @@
     const hy = 5.2, hx = hy * aspect;
     if (state === ST.MENU || state === ST.SELECT) { camx = 0; camy = 3.2; }
     const sx = W / (hx * 2), sy = H / (hy * 2);
-    function X(x) { return (x - (camx - hx)) * sx; }
-    function Y(y) { return H - (y - (camy - hy)) * sy; }
-    function S(v) { return v * sx; }
+    const X = x => (x - (camx - hx)) * sx;
+    const Y = y => H - (y - (camy - hy)) * sy;
+    const S = v => v * sx;
     return { hx, hy, X, Y, S, sx, sy };
   }
 
   function roundRect(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
     ctx.beginPath();
     ctx.moveTo(x + r, y);
     ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -273,29 +377,32 @@
   }
 
   function drawSpike(T, o, up) {
-    const x0 = T.X(o.x), x1 = T.X(o.x + o.w * 0.5), x2 = T.X(o.x + o.w);
     ctx.beginPath();
     if (!up) {
-      ctx.moveTo(x0, T.Y(o.y)); ctx.lineTo(x2, T.Y(o.y)); ctx.lineTo(x1, T.Y(o.y + o.h));
+      ctx.moveTo(T.X(o.x), T.Y(o.y));
+      ctx.lineTo(T.X(o.x + o.w), T.Y(o.y));
+      ctx.lineTo(T.X(o.x + o.w * 0.5), T.Y(o.y + o.h));
     } else {
-      ctx.moveTo(x0, T.Y(o.y + o.h)); ctx.lineTo(x2, T.Y(o.y + o.h)); ctx.lineTo(x1, T.Y(o.y));
+      ctx.moveTo(T.X(o.x), T.Y(o.y + o.h));
+      ctx.lineTo(T.X(o.x + o.w), T.Y(o.y + o.h));
+      ctx.lineTo(T.X(o.x + o.w * 0.5), T.Y(o.y));
     }
     ctx.closePath();
     ctx.fillStyle = "#eef2ff";
     ctx.fill();
+    ctx.strokeStyle = "rgba(10,16,40,0.35)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
   }
 
   function drawSaw(T, o) {
     const cx = T.X(o.x), cy = T.Y(o.y), rad = T.S(o.w * 0.55 + 0.35);
-    const rot = ttime * 4;
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(rot);
+    ctx.rotate(ttime * 4);
     ctx.beginPath();
-    const n = 8;
-    for (let i = 0; i < n; i++) {
-      const a0 = i / n * Math.PI * 2;
-      const a1 = (i + 0.5) / n * Math.PI * 2;
+    for (let i = 0; i < 8; i++) {
+      const a0 = i / 8 * Math.PI * 2, a1 = (i + 0.5) / 8 * Math.PI * 2;
       ctx.lineTo(Math.cos(a0) * rad * 0.55, Math.sin(a0) * rad * 0.55);
       ctx.lineTo(Math.cos(a1) * rad, Math.sin(a1) * rad);
     }
@@ -347,21 +454,29 @@
     ctx.restore();
   }
 
+  function hitPause(sx, sy) {
+    const pad = 18 * dpr;
+    const size = 44 * dpr;
+    return sx > W - size - pad * 2 && sy < size + pad * 2;
+  }
+
   function draw() {
     const T = world();
     const [br, bg, bb] = palette();
-    ctx.fillStyle = `rgb(${br},${bg},${bb})`;
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, `rgb(${br + 18},${bg + 8},${bb + 22})`);
+    sky.addColorStop(1, `rgb(${br},${bg},${bb})`);
+    ctx.fillStyle = sky;
     ctx.fillRect(0, 0, W, H);
 
     if (state === ST.MENU) {
-      for (let i = 0; i < 14; i++) {
+      for (let i = 0; i < 16; i++) {
         const bx = T.X(Math.sin(ttime * 0.4 + i) * 6 + i * 0.3 - 4);
         const by = T.Y(Math.cos(ttime * 0.3 + i * 1.3) * 3 + 3.2);
         ctx.fillStyle = "rgba(80,40,140,0.28)";
         ctx.fillRect(bx, by, T.S(0.8), T.S(0.8));
       }
       ctx.fillStyle = "#0a0718";
-      ctx.fillRect(0, T.Y(-1.6 + 3.2) /* ignore */, 0, 0);
       ctx.fillRect(0, T.Y(camy - T.hy + 1.6), W, H);
       ctx.fillStyle = "#33f0ff";
       ctx.fillRect(0, T.Y(camy - T.hy + 1.6) - 3, W, 4);
@@ -384,47 +499,52 @@
       ctx.fillStyle = "#fff";
       ctx.font = `800 ${Math.floor(T.S(0.85))}px ui-sans-serif, system-ui, sans-serif`;
       ctx.fillText("CUBEZUM", T.X(0), T.Y(6.35));
-      const pulse = 0.55 + 0.45 * Math.sin(ttime * 3);
-      ctx.globalAlpha = pulse;
+      ctx.globalAlpha = 0.55 + 0.45 * Math.sin(ttime * 3);
       ctx.fillStyle = "#5dfff6";
       ctx.font = `700 ${Math.floor(T.S(0.38))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("TAP TO PLAY", T.X(0), T.Y(2.7));
+      ctx.fillText("НАЖМИ ЧТОБЫ ИГРАТЬ", T.X(0), T.Y(2.7));
       ctx.globalAlpha = 1;
       ctx.fillStyle = "rgba(255,255,255,0.55)";
-      ctx.font = `600 ${Math.floor(T.S(0.22))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("TAP TO JUMP   ·   HOLD TO FLY", T.X(0), T.Y(camy - T.hy + 0.7));
+      ctx.font = `600 ${Math.floor(T.S(0.2))}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText("ТАП — ПРЫЖОК     УДЕРЖИВАЙ — ПОЛЁТ", T.X(0), T.Y(camy - T.hy + 0.7));
       return;
     }
 
     if (state === ST.SELECT) {
       ctx.textAlign = "center";
       ctx.fillStyle = "#fff";
-      ctx.font = `800 ${Math.floor(T.S(0.5))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("SELECT LEVEL", T.X(0), T.Y(6.3));
-      const names = ["PULSE", "SAWS", "SHIP"];
-      for (let i = 0; i < 3; i++) {
-        const x = -5.4 + i * 3.8, y = -0.4;
-        const X = T.X(x), Y = T.Y(y + 2.2), w = T.S(3.2), h = T.S(2.2);
+      ctx.font = `800 ${Math.floor(T.S(0.42))}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText("ВЫБОР УРОВНЯ", T.X(0), T.Y(6.45));
+
+      const cards = 5;
+      const cardW = 2.55, gap = 0.28;
+      const total = cards * cardW + (cards - 1) * gap;
+      const x0 = -total / 2;
+      for (let i = 0; i < cards; i++) {
+        const x = x0 + i * (cardW + gap), y = 0.15;
+        const X = T.X(x), Y = T.Y(y + 3.4), w = T.S(cardW), h = T.S(3.4);
         ctx.fillStyle = "#22143c";
-        roundRect(X, Y, w, h, 18);
-        ctx.fill();
-        ctx.strokeStyle = "#5dfff6";
-        ctx.lineWidth = 2;
-        ctx.stroke();
+        roundRect(X, Y, w, h, 16); ctx.fill();
+        ctx.strokeStyle = bestp[i] >= 100 ? "#5dffb0" : "#5dfff6";
+        ctx.lineWidth = 2; ctx.stroke();
         ctx.fillStyle = "#5dfff6";
-        ctx.font = `800 ${Math.floor(T.S(0.32))}px ui-sans-serif, system-ui, sans-serif`;
-        ctx.fillText(names[i], X + w / 2, Y + h * 0.42);
+        ctx.font = `800 ${Math.floor(T.S(0.22))}px ui-sans-serif, system-ui, sans-serif`;
+        ctx.fillText(NAMES[i], X + w / 2, Y + h * 0.28);
+        ctx.fillStyle = "rgba(255,255,255,0.55)";
+        ctx.font = `700 ${Math.floor(T.S(0.14))}px ui-sans-serif, system-ui, sans-serif`;
+        ctx.fillText(DIFF[i], X + w / 2, Y + h * 0.42);
         ctx.fillStyle = "#fff";
-        ctx.font = `600 ${Math.floor(T.S(0.2))}px ui-sans-serif, system-ui, sans-serif`;
-        ctx.fillText("BEST " + bestp[i] + "%", X + w / 2, Y + h * 0.7);
+        ctx.font = `700 ${Math.floor(T.S(0.16))}px ui-sans-serif, system-ui, sans-serif`;
+        ctx.fillText((bestp[i] || 0) + "%", X + w / 2, Y + h * 0.62);
+        ctx.fillStyle = "#ffd93a";
+        ctx.fillText("★".repeat(coinsBest[i] || 0) + "☆".repeat(3 - (coinsBest[i] || 0)), X + w / 2, Y + h * 0.82);
       }
-      ctx.fillStyle = "rgba(255,255,255,0.55)";
-      ctx.font = `600 ${Math.floor(T.S(0.22))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("TAP A LEVEL TO START", T.X(0), T.Y(0.4));
+      ctx.fillStyle = "rgba(255,255,255,0.5)";
+      ctx.font = `600 ${Math.floor(T.S(0.18))}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText("НАЗАД — тап снизу экрана", T.X(0), T.Y(camy - T.hy + 0.55));
       return;
     }
 
-    /* parallax */
     for (let i = 0; i < 18; i++) {
       const bx = camx * 0.35 + i * 3.4 - 10;
       const by = 4.5 + Math.sin(i * 1.7) * 2.2;
@@ -438,26 +558,24 @@
     ctx.fillRect(T.X(gx0), T.Y(0), T.S(T.hx * 2 + 4), H);
     ctx.fillStyle = "#33f0ff";
     ctx.fillRect(T.X(gx0), T.Y(0) - 3, T.S(T.hx * 2 + 4), 4);
-    const start = Math.floor(gx0) - 1, end = Math.floor(camx + T.hx) + 2;
-    for (let k = start; k <= end; k++) {
-      ctx.fillStyle = k % 2 ? `rgba(255,255,255,0.05)` : `rgba(0,0,0,0.12)`;
+    const start = Math.floor(gx0) - 1, endg = Math.floor(camx + T.hx) + 2;
+    for (let k = start; k <= endg; k++) {
+      ctx.fillStyle = k % 2 ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.12)";
       ctx.fillRect(T.X(k), T.Y(0), T.S(1), T.S(0.85));
     }
-    if (level === 2) {
+    if (level === 2 || level === 4) {
       ctx.fillStyle = "rgba(51,240,255,0.45)";
       ctx.fillRect(T.X(gx0), T.Y(7.28), T.S(T.hx * 2 + 4), 3);
     }
 
     for (let i = 0; i < trail.length; i++) {
-      const a = i / trail.length;
-      const p = trail[i];
-      const sz = T.S(0.55 * a);
+      const a = i / trail.length, p = trail[i], sz = T.S(0.55 * a);
       ctx.fillStyle = `rgba(38,242,255,${a * 0.35})`;
       ctx.fillRect(T.X(p.x) - sz / 2, T.Y(p.y) - sz / 2, sz, sz);
     }
 
     for (const o of objs) {
-      if (o.x > camx + T.hx + 2 || o.x + o.w < camx - T.hx - 2) continue;
+      if (o.x > camx + T.hx + 2 || o.x + (o.w || 1) < camx - T.hx - 2) continue;
       if (o.type === O.SPIKE) drawSpike(T, o, 0);
       else if (o.type === O.SPIKE_U) drawSpike(T, o, 1);
       else if (o.type === O.BLOCK) {
@@ -468,23 +586,36 @@
         ctx.fillStyle = "rgba(120,220,255,0.45)";
         ctx.fillRect(T.X(o.x) + T.S(0.18), T.Y(o.y + o.h) + 4, T.S(o.w - 0.36), 4);
       } else if (o.type === O.PAD) {
-        ctx.fillStyle = "#ffd93a";
+        ctx.fillStyle = o.used ? "#8a7018" : "#ffd93a";
         ctx.fillRect(T.X(o.x), T.Y(o.y + o.h), T.S(o.w), T.S(o.h));
-      } else if (o.type === O.ORB) {
+      } else if (o.type === O.ORB && !o.used) {
         const cx = T.X(o.x + o.w * 0.5), cy = T.Y(o.y + o.h * 0.5);
-        ctx.beginPath(); ctx.arc(cx, cy, T.S(0.48), 0, Math.PI * 2);
+        const pulse = 0.9 + 0.12 * Math.sin(ttime * 8);
+        ctx.beginPath(); ctx.arc(cx, cy, T.S(0.48 * pulse), 0, Math.PI * 2);
         ctx.fillStyle = "rgba(255,217,58,0.3)"; ctx.fill();
         ctx.beginPath(); ctx.arc(cx, cy, T.S(0.32), 0, Math.PI * 2);
         ctx.fillStyle = "#ffd93a"; ctx.fill();
       } else if (o.type === O.SAW) drawSaw(T, o);
-      else if (o.type === O.SHIP || o.type === O.CUBE) {
-        ctx.fillStyle = o.type === O.SHIP ? "rgba(51,200,255,0.28)" : "rgba(255,56,208,0.28)";
+      else if (o.type === O.SHIP || o.type === O.CUBE || o.type === O.FAST) {
+        const col = o.type === O.CUBE ? "#ff38d0" : o.type === O.FAST ? "#ff7a2b" : "#33f0ff";
+        ctx.fillStyle = col + "48";
         ctx.fillRect(T.X(o.x), T.Y(o.y + o.h), T.S(o.w), T.S(o.h));
-        ctx.fillStyle = o.type === O.SHIP ? "#33f0ff" : "#ff38d0";
+        ctx.fillStyle = col;
         ctx.fillRect(T.X(o.x + 0.15), T.Y(o.y + o.h), T.S(0.18), T.S(o.h));
         ctx.fillRect(T.X(o.x + o.w - 0.33), T.Y(o.y + o.h), T.S(0.18), T.S(o.h));
+      } else if (o.type === O.COIN && !o.used) {
+        ctx.save();
+        ctx.translate(T.X(o.x + o.w * 0.5), T.Y(o.y + o.h * 0.5));
+        ctx.rotate(ttime * 3);
+        ctx.fillStyle = "#ffd93a";
+        ctx.shadowColor = "#ffd93a";
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.arc(0, 0, T.S(0.28), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       } else if (o.type === O.END) {
-        const g = ctx.createLinearGradient(T.X(o.x), 0, T.X(o.x) + T.S(0.4), 0);
+        const g = ctx.createLinearGradient(T.X(o.x), 0, T.X(o.x) + T.S(0.5), 0);
         g.addColorStop(0, "#5dffb0"); g.addColorStop(1, "rgba(93,255,176,0)");
         ctx.fillStyle = g;
         ctx.fillRect(T.X(o.x), T.Y(8), T.S(0.5), T.S(8));
@@ -504,55 +635,107 @@
       ctx.fillRect(0, 0, W, H);
     }
 
-    /* HUD */
-    const bw = T.S(T.hx * 1.15), bh = T.S(0.16);
-    const bx = T.X(camx) - bw / 2, by = T.S(0.35);
+    const bw = T.S(T.hx * 1.05), bh = Math.max(8, T.S(0.14));
+    const bx = T.X(camx) - bw / 2, by = 14 * dpr + (H * 0.02);
     ctx.fillStyle = "rgba(0,0,0,0.45)";
     roundRect(bx, by, bw, bh, 8); ctx.fill();
     ctx.fillStyle = "#26f2ff";
-    roundRect(bx, by, bw * progress, bh, 8); ctx.fill();
+    roundRect(bx, by, Math.max(0, bw * progress), bh, 8); ctx.fill();
     ctx.beginPath();
-    ctx.arc(bx + bw * progress, by + bh / 2, T.S(0.16), 0, Math.PI * 2);
+    ctx.arc(bx + bw * progress, by + bh / 2, T.S(0.14), 0, Math.PI * 2);
     ctx.fill();
 
     ctx.textAlign = "center";
     ctx.fillStyle = "#fff";
-    ctx.font = `700 ${Math.floor(T.S(0.22))}px ui-sans-serif, system-ui, sans-serif`;
-    ctx.fillText(Math.floor(progress * 100) + "%", T.X(camx), by + bh + T.S(0.38));
+    ctx.font = `700 ${Math.floor(16 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+    ctx.fillText(Math.floor(progress * 100) + "%", W / 2, by + bh + 22 * dpr);
     ctx.textAlign = "left";
-    ctx.globalAlpha = 0.8;
-    ctx.fillText("ATTEMPT " + attempts, T.X(camx - T.hx + 0.35), by + T.S(0.12) + T.S(0.5));
+    ctx.globalAlpha = 0.85;
+    ctx.fillText("ATTEMPT " + attempts, 16 * dpr, by + bh + 22 * dpr);
+    ctx.fillStyle = "#ffd93a";
+    ctx.fillText("★ " + coins + "/" + coinTotal, 16 * dpr, by + bh + 44 * dpr);
     ctx.globalAlpha = 1;
+
+    /* pause button */
+    const ps = 36 * dpr, pxb = W - ps - 16 * dpr, pyb = 14 * dpr;
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    roundRect(pxb, pyb, ps, ps, 8); ctx.fill();
+    ctx.fillStyle = "#fff";
+    if (state === ST.PAUSE) {
+      ctx.beginPath();
+      ctx.moveTo(pxb + ps * 0.32, pyb + ps * 0.28);
+      ctx.lineTo(pxb + ps * 0.72, pyb + ps * 0.5);
+      ctx.lineTo(pxb + ps * 0.32, pyb + ps * 0.72);
+      ctx.fill();
+    } else {
+      ctx.fillRect(pxb + ps * 0.3, pyb + ps * 0.28, ps * 0.14, ps * 0.44);
+      ctx.fillRect(pxb + ps * 0.56, pyb + ps * 0.28, ps * 0.14, ps * 0.44);
+    }
+
     ctx.textAlign = "center";
+    if (splash > 0 && state === ST.PLAY) {
+      ctx.globalAlpha = Math.min(1, splash * 1.4);
+      ctx.font = `800 ${Math.floor(36 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillStyle = "#fff";
+      ctx.fillText("ATTEMPT " + attempts, W / 2, H * 0.42);
+      ctx.globalAlpha = 1;
+    }
     if (state === ST.DEAD) {
-      ctx.font = `800 ${Math.floor(T.S(0.42))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("TAP TO RETRY", T.X(camx), T.Y(camy));
+      ctx.font = `800 ${Math.floor(32 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillStyle = "#fff";
+      ctx.fillText("НАЖМИ ЧТОБЫ ПОВТОРИТЬ", W / 2, H * 0.48);
     }
     if (state === ST.WIN) {
       ctx.fillStyle = "#5dffb0";
-      ctx.font = `800 ${Math.floor(T.S(0.48))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("LEVEL COMPLETE", T.X(camx), T.Y(camy + 0.6));
+      ctx.font = `800 ${Math.floor(34 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText("УРОВЕНЬ ПРОЙДЕН", W / 2, H * 0.42);
+      ctx.fillStyle = "#ffd93a";
+      ctx.font = `700 ${Math.floor(22 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText("★".repeat(coins) + "☆".repeat(Math.max(0, coinTotal - coins)), W / 2, H * 0.5);
       ctx.fillStyle = "#fff";
-      ctx.font = `700 ${Math.floor(T.S(0.32))}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.fillText("TAP TO CONTINUE", T.X(camx), T.Y(camy - 0.3));
+      ctx.fillText(level < 4 ? "ДАЛЬШЕ" : "К УРОВНЯМ", W / 2, H * 0.58);
+    }
+    if (state === ST.PAUSE) {
+      ctx.fillStyle = "rgba(6,4,20,0.55)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#fff";
+      ctx.font = `800 ${Math.floor(36 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText("ПАУЗА", W / 2, H * 0.38);
+      ctx.font = `700 ${Math.floor(20 * dpr)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillStyle = "#5dfff6";
+      ctx.fillText("ПРОДОЛЖИТЬ", W / 2, H * 0.5);
+      ctx.fillStyle = "#fff";
+      ctx.fillText("ЗАНОВО          МЕНЮ", W / 2, H * 0.6);
     }
   }
 
   function screenToWorld(sx, sy) {
     const T = world();
-    const x = camx - T.hx + (sx / W) * (T.hx * 2);
-    const y = camy + T.hy - (sy / H) * (T.hy * 2);
-    return { x, y };
+    return {
+      x: camx - T.hx + (sx / W) * (T.hx * 2),
+      y: camy + T.hy - (sy / H) * (T.hy * 2)
+    };
   }
 
   function down(sx, sy) {
+    audio();
+    if (state === ST.PLAY && hitPause(sx, sy)) { state = ST.PAUSE; hold = 0; tap = 0; return; }
+    if (state === ST.PAUSE) {
+      if (hitPause(sx, sy) || sy < H * 0.52) { state = ST.PLAY; return; }
+      if (sx < W * 0.5) { attempts++; state = ST.PLAY; reset(); return; }
+      state = ST.MENU; return;
+    }
     hold = 1; tap = 1;
     if (state === ST.MENU) { state = ST.SELECT; tap = 0; return; }
     if (state === ST.SELECT) {
       const p = screenToWorld(sx, sy);
-      for (let i = 0; i < 3; i++) {
-        const x = -5.4 + i * 3.8, y = -0.4;
-        if (p.x >= x && p.x <= x + 3.2 && p.y >= y && p.y <= y + 2.2) {
+      if (p.y < camy - 3.4) { state = ST.MENU; tap = 0; return; }
+      const cards = 5, cardW = 2.55, gap = 0.28;
+      const total = cards * cardW + (cards - 1) * gap;
+      const x0 = -total / 2;
+      for (let i = 0; i < cards; i++) {
+        const x = x0 + i * (cardW + gap), y = 0.15;
+        if (p.x >= x && p.x <= x + cardW && p.y >= y && p.y <= y + 3.4) {
           level = i; attempts = 1; state = ST.PLAY; reset(); tap = 0; return;
         }
       }
@@ -571,8 +754,13 @@
   canvas.addEventListener("pointercancel", up);
   addEventListener("keydown", e => {
     if (e.repeat) return;
+    if (e.code === "Escape") {
+      if (state === ST.PLAY) state = ST.PAUSE;
+      else if (state === ST.PAUSE || state === ST.SELECT) state = ST.MENU;
+      return;
+    }
     if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") down(W / 2, H / 2);
-    if (e.code === "Escape") state = ST.MENU;
+    if (e.code === "KeyP" && state === ST.PLAY) state = ST.PAUSE;
   });
   addEventListener("keyup", e => {
     if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") up();

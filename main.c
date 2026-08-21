@@ -18,13 +18,13 @@
 #define MAX_V   12000
 
 enum {
-    ST_MENU = 0, ST_SELECT, ST_PLAY, ST_DEAD, ST_WIN
+    ST_MENU = 0, ST_SELECT, ST_PLAY, ST_DEAD, ST_WIN, ST_PAUSE
 };
 enum {
-    O_SPIKE = 1, O_BLOCK, O_PAD, O_ORB, O_SHIP, O_CUBE, O_END, O_SAW, O_SPIKE_U
+    O_SPIKE = 1, O_BLOCK, O_PAD, O_ORB, O_SHIP, O_CUBE, O_END, O_SAW, O_SPIKE_U, O_COIN, O_FAST
 };
 
-typedef struct { int type; float x, y, w, h; } Obj;
+typedef struct { int type; float x, y, w, h; int used; } Obj;
 typedef struct { float x, y, vx, vy, r, g, b, a, life, size; int alive; } Pt;
 typedef struct { float x, y, a; } Tr;
 
@@ -39,10 +39,11 @@ static GLuint g_prog, g_a_pos, g_a_col, g_u_cam, g_u_half;
 static float vpos[MAX_V * 2], vcol[MAX_V * 4];
 static int nv;
 
-static int state = ST_MENU, level = 0, attempts = 1, bestp[3];
-static int nobj, grounded, ship, dead, won, hold, tap, jumped;
-static float px, py, pvy, prot, camx, camy, view_hy, view_hx;
+static int state = ST_MENU, level = 0, attempts = 1, bestp[5], coinsBest[5];
+static int nobj, grounded, ship, dead, won, hold, tap, jumped, coins, coinTotal;
+static float px, py, pvy, prot, camx, camy, view_hy, view_hx, spd;
 static float ttime, shake, flash, acc, endx, progress, best_run, wait_t;
+static float jumpBuf, coyote, splash;
 static double last_t;
 static Obj objs[MAX_OBJ];
 static Pt  pts[MAX_PT];
@@ -51,7 +52,6 @@ static int ntr, tr_i;
 static float bg_r, bg_g, bg_b;
 static float menu_rot;
 
-static const float SPEED = 10.4f;
 static const float GRAV  = 78.0f;
 static const float JUMP  = 17.6f;
 static const float SHIPG = 26.0f;
@@ -237,6 +237,7 @@ static void add_obj(int type, float x, float y, float w, float h) {
     objs[nobj].y = y;
     objs[nobj].w = w;
     objs[nobj].h = h;
+    objs[nobj].used = 0;
     nobj++;
 }
 static void spike_row(float x, int n) {
@@ -371,6 +372,7 @@ static void reset_run(void) {
     grounded = 1; ship = 0; dead = 0; won = 0;
     hold = 0; tap = 0; jumped = 0;
     ttime = 0; shake = 0; flash = 0; progress = 0; best_run = 0;
+    jumpBuf = 0; coyote = 0; splash = 0.9f;
     ntr = 0; tr_i = 0;
     memset(pts, 0, sizeof(pts));
     memset(trail, 0, sizeof(trail));
@@ -397,12 +399,15 @@ static void win(void) {
     spawn_burst(px + 0.5f, py + 1.2f, 1.f, 0.85f, 0.2f, 24);
     spawn_burst(px + 0.5f, py + 1.2f, 0.2f, 1.f, 0.9f, 18);
     bestp[level] = 100;
+    if (coins > coinsBest[level]) coinsBest[level] = coins;
 }
 
 static void jump_now(float pwr) {
     pvy = pwr;
     grounded = 0;
     jumped = 1;
+    jumpBuf = 0;
+    coyote = 0;
 }
 
 static void update_play(float dt) {
@@ -410,6 +415,7 @@ static void update_play(float dt) {
     ttime += dt;
     if (shake > 0) shake -= dt;
     if (flash > 0) flash -= dt;
+    if (splash > 0) splash -= dt;
 
     if (dead || won) {
         wait_t += dt;
@@ -419,12 +425,21 @@ static void update_play(float dt) {
             reset_run();
             tap = 0;
         }
-        if (won && tap && wait_t > 0.4f) {
-            state = ST_SELECT;
+        if (won && tap && wait_t > 0.45f) {
+            if (level < 4) {
+                level++;
+                attempts = 1;
+                state = ST_PLAY;
+                reset_run();
+            } else state = ST_SELECT;
             tap = 0;
         }
         goto particles;
     }
+
+    jumpBuf -= dt; if (jumpBuf < 0) jumpBuf = 0;
+    coyote -= dt; if (coyote < 0) coyote = 0;
+    if (tap) jumpBuf = 0.12f;
 
     if (ship) {
         if (hold) pvy += SHIPT * dt;
@@ -444,7 +459,6 @@ static void update_play(float dt) {
         } else {
             prot += 400.f * dt;
         }
-        if (grounded && tap) jump_now(JUMP);
         /* landing on blocks */
         for (i = 0; i < nobj; i++) {
             Obj *o = &objs[i];
@@ -456,9 +470,11 @@ static void update_play(float dt) {
                 prot = floorf(prot / 90.f + 0.5f) * 90.f;
             }
         }
+        if (grounded) coyote = 0.08f;
+        if (jumpBuf > 0 && coyote > 0) jump_now(JUMP);
     }
 
-    px += SPEED * dt;
+    px += spd * dt;
     progress = clampf(px / endx, 0.f, 1.f);
     if ((int)(progress * 100.f) > bestp[level] && !dead)
         bestp[level] = (int)(progress * 100.f);
@@ -506,9 +522,10 @@ static void update_play(float dt) {
                     py + 0.2f < o->y + o->h)
                     die();
             }
-        } else if (o->type == O_PAD) {
-            if (aabb(px, py, 1, 1, o->x, o->y, o->w, o->h + 0.2f)) {
+        } else if (o->type == O_PAD && !o->used) {
+            if (aabb(px, py, 1, 1, o->x, o->y, o->w, o->h + 0.25f)) {
                 jump_now(JUMP * 1.38f);
+                o->used = 1;
                 spawn_burst(o->x + 0.5f, o->y + 0.4f, 1.f, 0.9f, 0.2f, 6);
             }
         } else if (o->type == O_SHIP) {
@@ -517,6 +534,14 @@ static void update_play(float dt) {
             if (aabb(px, py, 1, 1, o->x, o->y, o->w, o->h)) {
                 ship = 0;
                 if (py < 0) py = 0;
+            }
+        } else if (o->type == O_FAST) {
+            if (aabb(px, py, 1, 1, o->x, o->y, o->w, o->h)) spd = 13.4f;
+        } else if (o->type == O_COIN && !o->used) {
+            if (aabb(px, py, 1, 1, o->x, o->y, o->w, o->h)) {
+                o->used = 1;
+                coins++;
+                spawn_burst(o->x, o->y, 1.f, 0.85f, 0.2f, 10);
             }
         } else if (o->type == O_END) {
             if (px + 0.5f >= o->x) win();
@@ -549,6 +574,8 @@ static void palette(float p) {
     float r2 = 0.04f, g2 = 0.10f, b2 = 0.24f;
     if (level == 1) { r1 = 0.18f; g1 = 0.03f; b1 = 0.12f; r2 = 0.08f; g2 = 0.02f; b2 = 0.18f; }
     if (level == 2) { r1 = 0.03f; g1 = 0.12f; b1 = 0.18f; r2 = 0.08f; g2 = 0.04f; b2 = 0.20f; }
+    if (level == 3) { r1 = 0.14f; g1 = 0.05f; b1 = 0.03f; r2 = 0.07f; g2 = 0.03f; b2 = 0.16f; }
+    if (level == 4) { r1 = 0.03f; g1 = 0.03f; b1 = 0.16f; r2 = 0.16f; g2 = 0.03f; b2 = 0.11f; }
     bg_r = r1 + (r2 - r1) * u;
     bg_g = g1 + (g2 - g1) * u;
     bg_b = b1 + (b2 - b1) * u;
@@ -628,7 +655,7 @@ static void draw_world(void) {
     }
 
     /* ceiling hint in ship levels */
-    if (level == 2)
+    if (level == 2 || level == 4)
         rect(gx0, 7.2f, gw, 0.08f, 0.2f, 0.95f, 1.f, 0.5f);
 
     /* trail */
@@ -652,10 +679,14 @@ static void draw_world(void) {
             rect(o->x + 0.18f, o->y + o->h - 0.22f, o->w - 0.36f, 0.08f, 0.45f, 0.85f, 1.f, 0.5f);
             break;
         case O_PAD:
-            rect(o->x, o->y, o->w, o->h, 1.f, 0.85f, 0.15f, 1.f);
-            rect(o->x + 0.1f, o->y + 0.08f, o->w - 0.2f, 0.1f, 1.f, 1.f, 0.6f, 1.f);
+            if (o->used) rect(o->x, o->y, o->w, o->h, 0.45f, 0.38f, 0.1f, 1.f);
+            else {
+                rect(o->x, o->y, o->w, o->h, 1.f, 0.85f, 0.15f, 1.f);
+                rect(o->x + 0.1f, o->y + 0.08f, o->w - 0.2f, 0.1f, 1.f, 1.f, 0.6f, 1.f);
+            }
             break;
         case O_ORB:
+            if (o->used) break;
             circle(o->x + o->w * 0.5f, o->y + o->h * 0.5f, 0.48f, 14, 1.f, 0.85f, 0.15f, 0.35f);
             circle(o->x + o->w * 0.5f, o->y + o->h * 0.5f, 0.32f, 12, 1.f, 0.9f, 0.2f, 1.f);
             circle(o->x + o->w * 0.5f, o->y + o->h * 0.5f, 0.14f, 10, 1.f, 1.f, 0.7f, 1.f);
@@ -672,6 +703,15 @@ static void draw_world(void) {
             rect(o->x, o->y, o->w, o->h, 1.f, 0.3f, 0.85f, 0.28f);
             rect(o->x + 0.15f, o->y, 0.18f, o->h, 1.f, 0.3f, 0.85f, 0.85f);
             rect(o->x + o->w - 0.33f, o->y, 0.18f, o->h, 1.f, 0.3f, 0.85f, 0.85f);
+            break;
+        case O_FAST:
+            rect(o->x, o->y, o->w, o->h, 1.f, 0.45f, 0.15f, 0.28f);
+            rect(o->x + 0.15f, o->y, 0.18f, o->h, 1.f, 0.5f, 0.15f, 0.85f);
+            rect(o->x + o->w - 0.33f, o->y, 0.18f, o->h, 1.f, 0.5f, 0.15f, 0.85f);
+            break;
+        case O_COIN:
+            if (!o->used)
+                circle(o->x + o->w * 0.5f, o->y + o->h * 0.5f, 0.28f, 12, 1.f, 0.85f, 0.15f, 1.f);
             break;
         case O_END:
             rect(o->x, o->y, 0.35f, 8.f, 0.3f, 1.f, 0.55f, 0.85f);
@@ -706,7 +746,24 @@ static void hud_play(void) {
 
     snprintf(buf, sizeof(buf), "ATTEMPT %d", attempts);
     text_at(left, top - 0.15f, 0.048f, buf, 1, 1, 1, 0.75f);
+    snprintf(buf, sizeof(buf), "* %d/%d", coins, coinTotal);
+    text_at(left, top - 0.55f, 0.045f, buf, 1.f, 0.85f, 0.2f, 0.9f);
 
+    /* pause button */
+    rect(camx + view_hx - 1.15f, top - 0.15f, 0.8f, 0.8f, 0, 0, 0, 0.4f);
+    if (state == ST_PAUSE) {
+        tri(camx + view_hx - 0.95f, top, camx + view_hx - 0.5f, top + 0.25f,
+            camx + view_hx - 0.95f, top + 0.5f, 1, 1, 1, 1);
+    } else {
+        rect(camx + view_hx - 0.95f, top + 0.05f, 0.14f, 0.5f, 1, 1, 1, 1);
+        rect(camx + view_hx - 0.68f, top + 0.05f, 0.14f, 0.5f, 1, 1, 1, 1);
+    }
+
+    if (splash > 0 && state == ST_PLAY) {
+        snprintf(buf, sizeof(buf), "ATTEMPT %d", attempts);
+        text_at(camx - text_w(buf, 0.1f) * 0.5f, camy + 0.4f, 0.1f, buf, 1, 1, 1,
+                clampf(splash * 1.4f, 0, 1));
+    }
     if (state == ST_DEAD) {
         const char *m = "TAP TO RETRY";
         float s = 0.09f;
@@ -716,8 +773,14 @@ static void hud_play(void) {
         const char *m = "LEVEL COMPLETE";
         float s = 0.1f;
         text_at(camx - text_w(m, s) * 0.5f, camy + 0.6f, s, m, 0.3f, 1.f, 0.7f, 1.f);
-        const char *m2 = "TAP TO CONTINUE";
+        const char *m2 = level < 4 ? "TAP FOR NEXT" : "TAP TO CONTINUE";
         text_at(camx - text_w(m2, 0.07f) * 0.5f, camy - 0.3f, 0.07f, m2, 1, 1, 1, 0.9f);
+    }
+    if (state == ST_PAUSE) {
+        rect(camx - view_hx, camy - view_hy, view_hx * 2, view_hy * 2, 0.02f, 0.01f, 0.08f, 0.45f);
+        text_at(camx - text_w("PAUSE", 0.12f) * 0.5f, camy + 1.1f, 0.12f, "PAUSE", 1, 1, 1, 1);
+        text_at(camx - text_w("RESUME", 0.07f) * 0.5f, camy + 0.2f, 0.07f, "RESUME", 0.3f, 1.f, 1.f, 1);
+        text_at(camx - text_w("RETRY     MENU", 0.06f) * 0.5f, camy - 0.7f, 0.06f, "RETRY     MENU", 1, 1, 1, 0.9f);
     }
 }
 
@@ -766,22 +829,27 @@ static void draw_select(void) {
     rect(camx - view_hx - 1, camy - view_hy - 1, view_hx * 2 + 2, view_hy * 2 + 2,
          0.07f, 0.03f, 0.16f, 1.f);
     const char *title = "SELECT LEVEL";
-    text_at(camx - text_w(title, 0.1f) * 0.5f, camy + 3.1f, 0.1f, title, 1, 1, 1, 1);
+    text_at(camx - text_w(title, 0.09f) * 0.5f, camy + 3.2f, 0.09f, title, 1, 1, 1, 1);
 
-    const char *names[3] = {"PULSE", "SAWS", "SHIP"};
+    const char *names[5] = {"PULSE", "SAWS", "SHIP", "VAULT", "RUSH"};
     int i;
-    for (i = 0; i < 3; i++) {
-        float x = camx - 5.4f + i * 3.8f;
-        float y = camy - 0.4f;
-        rect(x, y, 3.2f, 2.2f, 0.12f, 0.08f, 0.22f, 1.f);
-        rect(x + 0.08f, y + 0.08f, 3.04f, 2.04f, 0.18f, 0.1f, 0.32f, 1.f);
-        text_at(x + 0.35f, y + 1.35f, 0.07f, names[i], 0.2f, 1.f, 1.f, 1.f);
+    float cardW = 2.5f, gap = 0.28f;
+    float total = 5 * cardW + 4 * gap;
+    float x0 = camx - total * 0.5f;
+    for (i = 0; i < 5; i++) {
+        float x = x0 + i * (cardW + gap);
+        float y = camy - 0.9f;
+        rect(x, y, cardW, 3.1f, 0.12f, 0.08f, 0.22f, 1.f);
+        rect(x + 0.07f, y + 0.07f, cardW - 0.14f, 2.96f, 0.18f, 0.1f, 0.32f, 1.f);
+        text_at(x + 0.22f, y + 2.15f, 0.045f, names[i], 0.2f, 1.f, 1.f, 1.f);
         char b[32];
-        snprintf(b, sizeof(b), "BEST %d%%", bestp[i]);
-        text_at(x + 0.35f, y + 0.45f, 0.05f, b, 1, 1, 1, 0.8f);
+        snprintf(b, sizeof(b), "%d%%", bestp[i]);
+        text_at(x + 0.35f, y + 1.15f, 0.05f, b, 1, 1, 1, 0.85f);
+        snprintf(b, sizeof(b), "*%d", coinsBest[i]);
+        text_at(x + 0.45f, y + 0.4f, 0.045f, b, 1.f, 0.85f, 0.2f, 0.9f);
     }
-    const char *back = "TAP LEVEL TO START";
-    text_at(camx - text_w(back, 0.05f) * 0.5f, camy - 2.6f, 0.05f, back, 1, 1, 1, 0.6f);
+    const char *back = "TAP LEVEL  OR  BACK BELOW";
+    text_at(camx - text_w(back, 0.04f) * 0.5f, camy - 2.7f, 0.04f, back, 1, 1, 1, 0.6f);
 }
 
 static void render(void) {
@@ -810,6 +878,15 @@ static void render(void) {
 static void on_touch(float sx, float sy, int down) {
     float wx = ui_x(sx), wy = ui_y(sy);
     if (!down) { hold = 0; return; }
+    if (state == ST_PLAY && sx > g_w * 0.88f && sy < g_h * 0.18f) {
+        state = ST_PAUSE; hold = 0; tap = 0; return;
+    }
+    if (state == ST_PAUSE) {
+        if (sx > g_w * 0.88f && sy < g_h * 0.18f) { state = ST_PLAY; return; }
+        if (wy > camy + 0.0f) { state = ST_PLAY; return; }
+        if (wx < camx) { attempts++; state = ST_PLAY; reset_run(); return; }
+        state = ST_MENU; return;
+    }
     hold = 1;
     tap = 1;
     if (state == ST_MENU) {
@@ -819,10 +896,14 @@ static void on_touch(float sx, float sy, int down) {
     }
     if (state == ST_SELECT) {
         int i;
-        for (i = 0; i < 3; i++) {
-            float x = camx - 5.4f + i * 3.8f;
-            float y = camy - 0.4f;
-            if (hit_btn(wx, wy, x, y, 3.2f, 2.2f)) {
+        float cardW = 2.5f, gap = 0.28f;
+        float total = 5 * cardW + 4 * gap;
+        float x0 = camx - total * 0.5f;
+        if (wy < camy - 2.2f) { state = ST_MENU; tap = 0; return; }
+        for (i = 0; i < 5; i++) {
+            float x = x0 + i * (cardW + gap);
+            float y = camy - 0.9f;
+            if (hit_btn(wx, wy, x, y, cardW, 3.1f)) {
                 level = i;
                 attempts = 1;
                 state = ST_PLAY;
@@ -855,6 +936,7 @@ static int32_t on_input(struct android_app *app, AInputEvent *ev) {
     if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_KEY) {
         if (AKeyEvent_getKeyCode(ev) == AKEYCODE_BACK &&
             AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN) {
+            if (state == ST_PLAY) { state = ST_PAUSE; return 1; }
             if (state != ST_MENU) { state = ST_MENU; return 1; }
         }
         if (AKeyEvent_getKeyCode(ev) == AKEYCODE_VOLUME_UP ||
@@ -917,6 +999,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         break;
     case APP_CMD_LOST_FOCUS:
         hold = 0;
+        if (state == ST_PLAY) state = ST_PAUSE;
         break;
     default: break;
     }

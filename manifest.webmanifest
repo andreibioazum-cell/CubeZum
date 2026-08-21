@@ -1,0 +1,12 @@
+{
+  "name": "CubeZum",
+  "short_name": "CubeZum",
+  "start_url": ".",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#07051a",
+  "theme_color": "#0b0620",
+  "icons": [
+    { "src": "res/drawable/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
